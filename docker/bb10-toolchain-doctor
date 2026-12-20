@@ -127,6 +127,35 @@ fi
 rm -rf "$probe"
 echo "bb10-cc/bb10-c++ for x86: C and C++ programs and a shared library link (not run: no simulator)"
 
+# Option/value pairs, depfiles, stdin and per-input -x tracking during link.
+probe=$(mktemp -d)
+mkdir "$probe/inc"
+printf '#define RESULT 0\n' > "$probe/inc/private.h"
+printf '#include "private.h"\nint main(void) { return RESULT; }\n' > "$probe/foo.c"
+printf 'int helper(void) { return 0; }\n' > "$probe/helper.c"
+printf 'extern "C" int helper(void);\nint main() { return helper(); }\n' > "$probe/extless"
+printf '#include "private.h"\nint probe_fn(void) { return RESULT; }\n' > "$probe/lib.c"
+for arch in arm x86; do
+    if ! QNX_ARCH=$arch bb10-cc -x c -iquote "$probe/inc" -mllvm -inline-threshold=50 \
+            -MMD -MF "$probe/$arch.d" -MT probe "$probe/foo.c" -o "$probe/$arch-file" || \
+       ! grep -q '^probe:' "$probe/$arch.d" || \
+       ! grep -q 'foo\.c' "$probe/$arch.d" || \
+       ! grep -q 'private\.h' "$probe/$arch.d" || \
+       ! QNX_ARCH=$arch bb10-cc -o "$probe/$arch-stdin" -iquote "$probe/inc" -x c - < "$probe/foo.c" || \
+       ! [ -s "$probe/$arch-file" ] || ! [ -s "$probe/$arch-stdin" ] || \
+       ! QNX_ARCH=$arch bb10-cc -c "$probe/helper.c" -o "$probe/$arch-helper.o" || \
+       ! QNX_ARCH=$arch bb10-c++ -x c++ "$probe/extless" -x none "$probe/$arch-helper.o" -o "$probe/$arch-mixed" || \
+       ! [ -s "$probe/$arch-mixed" ] || \
+       ! QNX_ARCH=$arch bb10-cc -shared -Wl,-soname,libprobe.so.1 -iquote "$probe/inc" \
+            -x c "$probe/lib.c" -o "$probe/$arch-libprobe.so.1" || \
+       ! llvm-readelf -d "$probe/$arch-libprobe.so.1" | grep -q 'SONAME.*\[libprobe\.so\.1\]'; then
+        echo "error: bb10-cc/bb10-c++ two-arg/-x link probes failed for $arch" >&2
+        exit 1
+    fi
+done
+rm -rf "$probe"
+echo "bb10-cc/bb10-c++: two-arg flags, depfiles, stdin, -x tracking and shared soname link (arm, x86)"
+
 # QNX 6.5.0 (x86): a program, a shared library with a constructor, a
 # thread-local variable and 64-bit division, and a program that pulls regcomp
 # from the static libc link against QNX 6.5.0's own SDK. Linking against
