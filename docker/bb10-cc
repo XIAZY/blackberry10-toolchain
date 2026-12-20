@@ -65,51 +65,80 @@ def clang(args):
 
 
 SOURCE_EXT = (".c", ".cc", ".cpp", ".cxx", ".s", ".S")
-# Compile options whose value is the next argument.
-TWO_ARG = {"-isystem", "-include", "-I", "-iquote", "-idirafter", "-x", "-MF", "-MT", "-MQ", "-Xclang", "-target"}
-# gcc options that only matter to gcc's own link step, or that ld does not need.
-IGNORED_LINK = {"-pthread", "-no-pie", "-g", "-rdynamic"}
+# Compile options whose value is the next argument (kept paired in cflags).
+TWO_ARG = {"-isystem", "-include", "-I", "-iquote", "-idirafter", "-D", "-U", "-MF", "-MT", "-MQ",
+           "-Xclang", "-mllvm", "-target"}
+# Single-token compile options and prefixes forwarded to the temporary clang -c step.
+COMPILE_SINGLE = {"-MD", "-MMD", "-MP", "-MG", "-pipe", "-w", "-ansi"}
+COMPILE_PREFIX = ("-D", "-U", "-I", "-std", "-O", "-f", "-W", "-g", "-m", "-pedantic",
+                  "-isystem", "-include", "-iquote", "-idirafter", "-MF", "-MT", "-MQ", "--target=")
+# Driver options ignored in compile-and-link mode.
+IGNORED_LINK = {"-pthread", "-no-pie", "-pie"}
 
 
 def link(args):
-    out, objs, ld_args, libs, cflags = "a.out", [], [], [], []
-    shared = False
-    sources = []
+    out, inputs, ld_args, libs, cflags = "a.out", [], [], [], []
+    shared, lang, seen_stdin = False, None, False
     i = 0
+
+    def take(opt):
+        nonlocal i
+        if i + 1 >= len(args):
+            sys.exit("bb10-cc: missing argument to " + opt)
+        i += 1
+        return args[i]
+
     while i < len(args):
         a = args[i]
         if a == "-o":
-            out = args[i + 1]; i += 2; continue
-        if a.startswith("-Wl,"):
+            out = take(a)
+        elif a.startswith("-Wl,"):
             ld_args += a[4:].split(",")
         elif a == "-Xlinker":
-            ld_args.append(args[i + 1]); i += 1
+            ld_args.append(take(a))
         elif a.startswith("-L"):
-            ld_args.append(a if len(a) > 2 else "-L" + args[i + 1]); i += (0 if len(a) > 2 else 1)
+            ld_args.append(a if len(a) > 2 else "-L" + take(a))
         elif a.startswith("-l"):
-            libs.append(a)
+            libs.append(a if len(a) > 2 else "-l" + take(a))
         elif a == "-shared":
             shared = True
         elif a == "-rdynamic":
             ld_args.append("--export-dynamic")
         elif a in ("-s", "-S"):
             ld_args.append(a)  # strip all / strip debug info, at link time
-        elif a in TWO_ARG and i + 1 < len(args):
-            cflags += [a, args[i + 1]]; i += 1
-        elif a.endswith(SOURCE_EXT) and not a.startswith("-"):
-            sources.append(a)
-        elif a.startswith("-") or a in IGNORED_LINK:
-            cflags.append(a)  # -O2, -m..., -f..., -g...: compile-only or harmless
+        elif a == "-x":
+            val = take(a)
+            lang = None if val == "none" else val
+        elif a in TWO_ARG:
+            cflags += [a, take(a)]
+        elif a in IGNORED_LINK:
+            pass
+        elif a in COMPILE_SINGLE or a.startswith(COMPILE_PREFIX):
+            cflags.append(a)
+        elif a == "-":
+            if seen_stdin:
+                sys.exit("bb10-cc: cannot read stdin '-' more than once")
+            seen_stdin = True
+            inputs.append(("src", a, lang))
+        elif a.startswith("-"):
+            pass
+        elif lang is not None or a.endswith(SOURCE_EXT):
+            inputs.append(("src", a, lang))
         else:
-            objs.append(a)
+            inputs.append(("obj", a))
         i += 1
 
     with tempfile.TemporaryDirectory() as tmp:
-        for n, src in enumerate(sources):
-            obj = os.path.join(tmp, "src%d.o" % n)
-            keep = [f for f in cflags if f.startswith(("-D", "-I", "-std", "-O", "-f", "-W", "-isystem", "-include"))
-                    or not f.startswith("-")]
-            if clang(keep + ["-c", src, "-o", obj]) != 0:
+        objs = []
+        src_n = 0
+        for item in inputs:
+            if item[0] == "obj":
+                objs.append(item[1])
+                continue
+            _, src, src_lang = item
+            obj = os.path.join(tmp, "src%d.o" % src_n)
+            src_n += 1
+            if clang(cflags + ["-c"] + (["-x", src_lang] if src_lang else []) + [src, "-o", obj]) != 0:
                 return 1
             objs.append(obj)
         ld = "ld.lld" if X86 else BINUTILS + "ld"
